@@ -164,6 +164,47 @@ def nuts_kernel(density: Callable, **params: Any) -> Callable:
 NUTS = Sampler(nuts_warmup, nuts_kernel)
 
 
+class Adaptation(NamedTuple):
+    """What warmup hands on to sampling, plus the key of each sampling transition.
+
+    Together with a chain's states, this is enough for `replay_transition` to
+    rerun any of the chain's transitions.
+
+    Attributes:
+        state: The chain's state at the end of warmup, where the first
+            transition starts.
+        parameters: The tuned kernel parameters, such as the step size and
+            inverse mass matrix. With ``flatten``, the inverse mass matrix
+            refers to the flattened position.
+        keys: The key of each sampling transition, in order.
+    """
+
+    state: Any
+    parameters: dict[str, Any]
+    keys: PRNGKeyArray
+
+
+class Evaluation(NamedTuple):
+    """One call to the target density during a replayed transition.
+
+    Attributes:
+        position: Where the density was evaluated, with the structure of the
+            sampled parameters.
+        kwargs: The keyword arguments the sampler passed, such as grapevine's
+            guess.
+        output: What the density returned.
+    """
+
+    position: PyTree
+    kwargs: dict[str, Any]
+    output: Any
+
+
+def _get_transition_keys(key: PRNGKeyArray, num_samples: int) -> Any:
+    """Get the key for each sampling transition, as `inference_loop` uses them."""
+    return jax.random.split(key, num_samples)
+
+
 def inference_loop(
     key: PRNGKeyArray,
     tuned_params: dict[str, Any],
@@ -208,7 +249,7 @@ def inference_loop(
         state, info = kernel(rng_key, state)
         return state, (state, info)
 
-    keys = jax.random.split(key, num_samples)
+    keys = _get_transition_keys(key, num_samples)
     _, (states, info) = jax.lax.scan(one_step, initial_state, keys)
 
     return states, info
@@ -224,8 +265,9 @@ def run_chain(
     *,
     flatten: bool = True,
     sampler: Sampler = NUTS,
+    return_adaptation: bool = False,
     **sample_kwargs: Any,
-) -> tuple[PyTree, PyTree]:
+) -> tuple[PyTree, PyTree] | tuple[PyTree, PyTree, Adaptation]:
     """Run warmup and sampling for a single chain.
 
     This function runs the full MCMC workflow for a single chain: warmup
@@ -257,6 +299,9 @@ def run_chain(
             out. See `run_sampler` for the trade-offs.
         sampler: The ``(make_warmup, make_kernel)`` pair to run. See
             `run_sampler`.
+        return_adaptation: Whether to also return an `Adaptation` for each
+            chain, so that `replay_transition` can rerun its transitions. The
+            result then has a third element.
         **sample_kwargs: Static parameters passed to the NUTS kernel during
             sampling (e.g., max_num_doublings).
 
@@ -304,6 +349,14 @@ def run_chain(
         unflatten_draws = jax.vmap(unflatten)
         states = _unflatten_state(states, unflatten_draws)
         info = _unflatten_info(info, unflatten_draws)
+        warmed_up_state = _unflatten_state(warmed_up_state, unflatten)
+    if return_adaptation:
+        adaptation = Adaptation(
+            warmed_up_state,
+            tuned_params,
+            _get_transition_keys(sample_key, n_sample),
+        )
+        return states, info, adaptation
     return states, info
 
 
@@ -348,8 +401,9 @@ def make_sampler_runner(
     warmup_options: dict[str, Any] | None = None,
     flatten: bool = True,
     sampler: Sampler = NUTS,
+    return_adaptation: bool = False,
     **kwargs: Any,
-) -> Callable[..., tuple[PyTree, PyTree]]:
+) -> Callable[..., tuple[PyTree, ...]]:
     """Build a reusable sampler whose compiled code is cached across calls.
 
     `run_nuts` constructs a fresh `jax.jit` on every call, so its compilation
@@ -369,6 +423,9 @@ def make_sampler_runner(
         sampling_options: Sampling-stage overrides, as for `run_nuts`.
         warmup_options: Warmup-stage overrides, as for `run_nuts`.
         flatten: Whether to ravel the position, as for `run_nuts`.
+        return_adaptation: Whether to also return an `Adaptation` for each
+            chain, so that `replay_transition` can rerun its transitions. The
+            result then has a third element.
         **kwargs: Arguments forwarded to both stages, as for `run_nuts`.
 
     Returns:
@@ -393,6 +450,7 @@ def make_sampler_runner(
             n_sample=n_sample,
             flatten=flatten,
             sampler=sampler,
+            return_adaptation=return_adaptation,
             **sample_kwargs,
         )
     )
@@ -406,7 +464,7 @@ def make_sampler_runner(
         key: PRNGKeyArray,
         init_params: PyTree,
         init_sd: PyTree | None = None,
-    ) -> tuple[PyTree, PyTree]:
+    ) -> tuple[PyTree, ...]:
         key1, key2 = jax.random.split(key)
         init_keys = jax.random.split(key1, n_chain)
         sample_keys = jax.random.split(key2, n_chain)
@@ -436,8 +494,9 @@ def run_sampler(
     warmup_options: dict[str, Any] | None = None,
     flatten: bool = True,
     sampler: Sampler = NUTS,
+    return_adaptation: bool = False,
     **kwargs: Any,
-) -> tuple[PyTree, PyTree]:
+) -> tuple[PyTree, ...]:
     """Run NUTS sampling with parallelization across multiple chains.
 
     This function coordinates the full MCMC workflow: initialization, warmup
@@ -488,6 +547,9 @@ def run_sampler(
             through ``warmup_kwargs``: warmup echoes its extra arguments back
             in ``tuned_params``, which then reach the kernel as per-step
             parameters.
+        return_adaptation: Whether to also return an `Adaptation` for each
+            chain, so that `replay_transition` can rerun its transitions. The
+            result then has a third element.
         **kwargs: Additional keyword arguments forwarded to both
             ``blackjax.window_adaptation`` (warmup) and the NUTS kernel
             (sampling). Use ``warmup_options`` or ``sampling_options`` to set
@@ -513,9 +575,87 @@ def run_sampler(
         warmup_options=warmup_options,
         flatten=flatten,
         sampler=sampler,
+        return_adaptation=return_adaptation,
         **kwargs,
     )
     return runner(key, init_params, init_sd)
+
+
+def replay_transition(
+    log_posterior: Callable,
+    states: PyTree,
+    adaptation: Adaptation,
+    chain: int,
+    draw: int,
+    *,
+    flatten: bool = True,
+    sampler: Sampler = NUTS,
+    **sample_kwargs: Any,
+) -> tuple[PyTree, PyTree, list[Evaluation]]:
+    """Rerun one sampling transition, recording every call to the target density.
+
+    The replay starts from the state before ``draw``, or from the end of warmup
+    for draw 0, and uses that transition's key and tuned parameters. It runs as
+    a separate jitted computation, so its floating point results can differ
+    from the original run's in the last digits.
+
+    NUTS stops a trajectory as soon as it diverges, so in a divergent
+    transition the last evaluation shows where the divergence happened. The
+    record has no momenta, so it does not show the energy error itself.
+
+    Args:
+        log_posterior: The target density. Passing a different one from
+            sampling shows whether a change to the model removes a divergence.
+        states: The chain states from `run_sampler`.
+        adaptation: The `Adaptation` from `run_sampler` with
+            ``return_adaptation=True``.
+        chain: The chain to replay.
+        draw: The draw whose transition to replay.
+        flatten: The value used for sampling.
+        sampler: The sampler used for sampling.
+        **sample_kwargs: The static kernel parameters used for sampling, such
+            as ``max_num_doublings``.
+
+    Returns:
+        The replayed state, the transition's info, and the density evaluations
+        in the order they happened.
+    """
+
+    def pick(tree: PyTree, index: Any) -> PyTree:
+        return jax.tree.map(lambda leaf: leaf[index], tree)
+
+    if draw == 0:
+        previous_state = pick(adaptation.state, chain)
+    else:
+        previous_state = pick(states, (chain, draw - 1))
+    evaluations: list[Evaluation] = []
+
+    def record(position: Any, kwargs: Any, output: Any) -> None:
+        evaluations.append(Evaluation(position, kwargs, output))
+
+    if flatten:
+        _, unflatten = _flatten_position(previous_state.position)
+        previous_state = previous_state._replace(
+            position=ravel_pytree(previous_state.position)[0],
+            logdensity_grad=ravel_pytree(previous_state.logdensity_grad)[0],
+        )
+    else:
+        unflatten = lambda position: position  # noqa: E731
+
+    def density(position: Any, **kwargs: Any) -> Any:
+        output = log_posterior(unflatten(position), **kwargs)
+        jax.debug.callback(
+            record, unflatten(position), kwargs, output, ordered=True
+        )
+        return output
+
+    parameters = {**pick(adaptation.parameters, chain), **sample_kwargs}
+    kernel = sampler.make_kernel(density, **parameters)
+    state, info = jax.jit(kernel)(adaptation.keys[chain, draw], previous_state)
+    if flatten:
+        state = _unflatten_state(state, unflatten)
+        info = _unflatten_info(info, unflatten)
+    return state, info, evaluations
 
 
 run_nuts = run_sampler

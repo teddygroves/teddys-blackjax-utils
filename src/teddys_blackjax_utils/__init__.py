@@ -1,5 +1,7 @@
 from teddys_blackjax_utils.mcmc import (
     NUTS,
+    Adaptation,
+    Evaluation,
     Sampler,
     get_init_params,
     inference_loop,
@@ -7,6 +9,7 @@ from teddys_blackjax_utils.mcmc import (
     make_sampler_runner,
     nuts_kernel,
     nuts_warmup,
+    replay_transition,
     run_chain,
     run_nuts,
     run_sampler,
@@ -15,6 +18,8 @@ from teddys_blackjax_utils.shard_map_patch import patch_for_shard_map
 
 __all__ = [
     "NUTS",
+    "Adaptation",
+    "Evaluation",
     "Sampler",
     "get_init_params",
     "inference_loop",
@@ -23,6 +28,7 @@ __all__ = [
     "nuts_kernel",
     "nuts_warmup",
     "patch_for_shard_map",
+    "replay_transition",
     "run_chain",
     "run_nuts",
     "run_sampler",

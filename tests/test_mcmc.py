@@ -17,6 +17,7 @@ from teddys_blackjax_utils.mcmc import (
     Sampler,
     nuts_kernel,
     nuts_warmup,
+    replay_transition,
     run_nuts,
     run_sampler,
 )
@@ -802,3 +803,125 @@ def test_grapenuts_matches_nuts():
     assert samples.shape == (2, 1000, 1)
     assert jnp.abs(jnp.mean(samples) - jnp.mean(expected.position["x"])) < 0.15
     assert jnp.abs(jnp.std(samples) - jnp.std(expected.position["x"])) < 0.15
+
+
+def _replay_all(log_posterior, states, info, adaptation, **kwargs):
+    """Replay every transition, checking each against the recorded one."""
+    n_chain, n_sample = info.is_divergent.shape
+    for chain in range(n_chain):
+        for draw in range(n_sample):
+            state, replayed_info, evaluations = replay_transition(
+                log_posterior, states, adaptation, chain, draw, **kwargs
+            )
+            expected = jax.tree.map(lambda leaf: leaf[chain, draw], states)
+            assert jax.tree.all(
+                jax.tree.map(jnp.allclose, state.position, expected.position)
+            )
+            assert replayed_info.is_divergent == info.is_divergent[chain, draw]
+            assert len(evaluations) == info.num_integration_steps[chain, draw]
+
+
+@pytest.mark.parametrize("flatten", [True, False])
+def test_replay_transition_reproduces_every_draw(flatten):
+    """Replaying each transition gives back its draw, divergence flag and
+    number of integration steps.
+    """
+    states, info, adaptation = run_sampler(
+        key=jax.random.PRNGKey(17),
+        log_posterior=log_density_multileaf,
+        init_params=MULTILEAF_INIT,
+        init_sd=1.0,
+        n_chain=2,
+        n_warmup=100,
+        n_sample=10,
+        flatten=flatten,
+        return_adaptation=True,
+    )
+
+    assert adaptation.parameters["step_size"].shape == (2,)
+    assert adaptation.keys.shape[:2] == (2, 10)
+    _replay_all(
+        log_density_multileaf, states, info, adaptation, flatten=flatten
+    )
+
+
+def log_density_funnel(params):
+    """Neal's funnel, whose neck makes NUTS diverge."""
+    v, x = params["v"], params["x"]
+    return (
+        jax.scipy.stats.norm.logpdf(v, 0.0, 3.0)
+        + jax.scipy.stats.norm.logpdf(x, 0.0, jnp.exp(v / 2)).sum()
+    )
+
+
+def test_replay_transition_records_a_divergence():
+    """A divergent transition in Neal's funnel replays as divergent, with one
+    evaluation per integration step.
+    """
+    states, info, adaptation = run_sampler(
+        key=jax.random.PRNGKey(19),
+        log_posterior=log_density_funnel,
+        init_params={"v": jnp.zeros(()), "x": jnp.zeros(9)},
+        init_sd=0.1,
+        n_chain=1,
+        n_warmup=200,
+        n_sample=200,
+        return_adaptation=True,
+    )
+    chains, draws = jnp.nonzero(info.is_divergent)
+    assert len(draws) > 0, "the funnel should cause a divergence"
+    chain, draw = int(chains[0]), int(draws[0])
+
+    _, replayed_info, evaluations = replay_transition(
+        log_density_funnel, states, adaptation, chain, draw
+    )
+
+    assert replayed_info.is_divergent
+    assert len(evaluations) == info.num_integration_steps[chain, draw]
+
+
+def test_replay_transition_passes_static_kwargs_to_the_kernel():
+    """Static kernel parameters such as max_num_doublings reach the replayed
+    kernel.
+    """
+    states, info, adaptation = run_sampler(
+        key=jax.random.PRNGKey(23),
+        log_posterior=log_density_fn,
+        init_params={"x": jnp.zeros(2)},
+        init_sd=1.0,
+        n_chain=1,
+        n_warmup=100,
+        n_sample=5,
+        max_num_doublings=2,
+        return_adaptation=True,
+    )
+
+    _replay_all(log_density_fn, states, info, adaptation, max_num_doublings=2)
+
+
+def test_replay_transition_with_grapenuts_records_guesses():
+    """Replay works with grapevine and records each evaluation's guess and
+    solution.
+    """
+    grapevine = pytest.importorskip("grapevine")
+    default_guess = jnp.array([0.01])
+    sampler = grapevine.grapenuts(default_guess)
+    states, info, adaptation = run_sampler(
+        key=jax.random.PRNGKey(29),
+        log_posterior=solved_density,
+        init_params={"x": jnp.array([0.0])},
+        init_sd=0.1,
+        n_chain=2,
+        n_warmup=100,
+        n_sample=5,
+        sampler=sampler,
+        return_adaptation=True,
+    )
+
+    _replay_all(solved_density, states, info, adaptation, sampler=sampler)
+    _, _, evaluations = replay_transition(
+        solved_density, states, adaptation, 0, 3, sampler=sampler
+    )
+    logdensity, solution = evaluations[0].output
+    assert evaluations[0].kwargs["guess"].shape == default_guess.shape
+    assert solution.shape == default_guess.shape
